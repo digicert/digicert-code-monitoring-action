@@ -35,7 +35,7 @@ jobs:
           echo "tag input is required when with-release is true" >&2
           exit 1
 
-      - uses: digicert/digicert-code-monitoring-action@v2-dev
+      - uses: digicert/digicert-code-monitoring-action@master
         with:
           host: "https://one.stage.az.digicert.net"
           api-key: ${{ secrets.STAGEAZ_API_KEY }}
