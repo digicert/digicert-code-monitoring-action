@@ -39,12 +39,17 @@ test('validates external artifact inputs and skip precedence', () => {
   const base = { RAW_HOST: 'https://example.com', RAW_CDN: 'https://cdn.example', RAW_API_KEY: 'secret' };
   assert.equal(execute('normalize-inputs', { ...base, RAW_EXTERNAL_PATHS: '["GITLEAKS:http://example.com/file"]' }).status, 1);
   assert.equal(execute('normalize-inputs', { ...base, RAW_SKIP_SBOM: 'maybe' }).status, 1);
+  assert.equal(execute('normalize-inputs', { ...base, RAW_SKIP_CBOM: 'maybe' }).status, 1);
   assert.equal(execute('normalize-inputs', { ...base, RAW_EXTERNAL_PATHS: '["bad entry"]' }).status, 1);
   const skipped = execute('normalize-inputs', { ...base, RAW_SKIP_SARIF: 'true', RAW_EXTERNAL_PATHS: '["GITLEAKS:not-a-url"]' });
   assert.equal(skipped.status, 0, skipped.stderr);
   assert.match(skipped.output, /DC_EXTERNAL_ARTIFACTS<<[^\n]+\n\[\]\n/);
-  const unused = execute('normalize-inputs', { ...base, RAW_SKIP_SARIF: 'true', RAW_LANGUAGES: 'invalid!language', RAW_SKIP_SBOM: 'true', RAW_SBOM_SPEC: 'invalid' });
+  const unused = execute('normalize-inputs', { ...base, RAW_SKIP_SARIF: 'true', RAW_LANGUAGES: 'invalid!language' });
   assert.equal(unused.status, 0, unused.stderr);
+  const skippedCbom = execute('normalize-inputs', { ...base, RAW_SKIP_CBOM: 'true', RAW_EXTERNAL_PATHS: 'CBOM:not-a-url' });
+  assert.equal(skippedCbom.status, 0, skippedCbom.stderr);
+  assert.match(skippedCbom.output, /DC_EXTERNAL_ARTIFACTS<<[^\n]+\n\[\]\n/);
+  assert.equal(execute('normalize-inputs', { ...base, RAW_EXTERNAL_PATHS: 'CBOM:http://example.com/file' }).status, 1);
   const lines = execute('normalize-inputs', { ...base, RAW_SKIP_SARIF: 'true', RAW_EXTERNAL_PATHS: 'GITLEAKS:not-a-url\n\nCODEQL:also-not-a-url\n' });
   assert.equal(lines.status, 0, lines.stderr);
   assert.match(lines.output, /DC_EXTERNAL_ARTIFACTS<<[^\n]+\n\[\]\n/);
@@ -102,10 +107,11 @@ test('validates scan-timeout before any scan runs', () => {
 
 test('computes run flags from skip settings', () => {
   const base = { RAW_HOST: 'https://example.com', RAW_CDN: 'https://cdn.example', RAW_API_KEY: 'secret' };
-  const flags = (output) => Object.fromEntries(['CODEQL', 'GITLEAKS', 'SBOM'].map((name) => [name, new RegExp(`DC_RUN_${name}<<[^\\n]+\\n(\\w+)\\n`).exec(output)[1]]));
-  assert.deepEqual(flags(execute('normalize-inputs', base).output), { CODEQL: 'true', GITLEAKS: 'true', SBOM: 'true' });
-  assert.deepEqual(flags(execute('normalize-inputs', { ...base, RAW_SKIP_SARIF: 'true' }).output), { CODEQL: 'false', GITLEAKS: 'false', SBOM: 'true' });
-  assert.deepEqual(flags(execute('normalize-inputs', { ...base, RAW_SKIP_SBOM: 'true' }).output), { CODEQL: 'true', GITLEAKS: 'true', SBOM: 'false' });
+  const flags = (output) => Object.fromEntries(['CODEQL', 'GITLEAKS', 'SBOM', 'CBOM'].map((name) => [name, new RegExp(`DC_RUN_${name}<<[^\\n]+\\n(\\w+)\\n`).exec(output)[1]]));
+  assert.deepEqual(flags(execute('normalize-inputs', base).output), { CODEQL: 'true', GITLEAKS: 'true', SBOM: 'true', CBOM: 'true' });
+  assert.deepEqual(flags(execute('normalize-inputs', { ...base, RAW_SKIP_SARIF: 'true' }).output), { CODEQL: 'false', GITLEAKS: 'false', SBOM: 'true', CBOM: 'true' });
+  assert.deepEqual(flags(execute('normalize-inputs', { ...base, RAW_SKIP_SBOM: 'true' }).output), { CODEQL: 'true', GITLEAKS: 'true', SBOM: 'false', CBOM: 'true' });
+  assert.deepEqual(flags(execute('normalize-inputs', { ...base, RAW_SKIP_CBOM: 'true' }).output), { CODEQL: 'true', GITLEAKS: 'true', SBOM: 'true', CBOM: 'false' });
 });
 
 test('resolves pull request context and commit overrides', () => {
@@ -113,6 +119,7 @@ test('resolves pull request context and commit overrides', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.output, /DC_REF_NAME<<[^\n]+\nfeature\n/);
   assert.match(result.output, /DC_COMMIT_SHA<<[^\n]+\noverride\n/);
+  assert.match(result.output, /DC_CBOM_OUTPUT<<[^\n]+\ncbom\.cdx\.json\n/);
 });
 
 test('preserves quoted trailing whitespace when normalizing with xargs', () => {

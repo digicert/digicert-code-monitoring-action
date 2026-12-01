@@ -2,7 +2,7 @@
 #
 # Code Monitoring Action v2.
 name: "DigiCert Code Monitoring Action v2 (smctl)"
-description: "Runs CodeQL + Gitleaks scans and generates an SBOM, then creates a release and uploads the results to DigiCert release monitoring via smctl."
+description: "Runs CodeQL + Gitleaks scans and generates an SBOM and CBOM, then creates a release and uploads the results to DigiCert release monitoring via smctl."
 author: "DigiCert"
 
 inputs:
@@ -78,17 +78,17 @@ inputs:
     default: "GITHUB_ACTION"
 
   digicert-cdn:
-    description: "Base URL for downloading the smctl binary. Must be HTTPS."
+    description: "Base URL for downloading the smctl binary. Must be HTTPS. SBOM and CBOM generation and upload need an smctl release that includes 'smctl attest generate' and 'smctl attest upload'."
     required: false
     default: "https://pki-downloads.digicert.com/stm/latest"
 
-  sbom-spec-version:
-    description: "CycloneDX spec version for smctl sbom generate (1.5 or 1.6)."
-    required: false
-    default: "1.6"
-
   skip-sbom:
     description: "Skip SBOM generation and upload, including external SBOM files."
+    required: false
+    default: "false"
+
+  skip-cbom:
+    description: "Skip CBOM generation and upload, including external CBOM files."
     required: false
     default: "false"
 
@@ -98,7 +98,7 @@ inputs:
     default: "false"
 
   external-paths:
-    description: 'External files to upload instead of generating them, one SCANNER_TYPE:HTTPS_URL per line (a JSON array of the same strings is also accepted), for example CODEQL:https://example.com/report.zip or SBOM:https://example.com/sbom.json. URLs must provide upload-ready files; HTTPS redirects, including to other hosts, are followed up to 5 times. Files larger than 512 MiB are rejected. Pass signed URLs through secrets.'
+    description: 'External files to upload instead of generating them, one SCANNER_TYPE:HTTPS_URL per line (a JSON array of the same strings is also accepted), for example CODEQL:https://example.com/report.zip, SBOM:https://example.com/sbom.json or CBOM:https://example.com/cbom.json. SBOM and CBOM files must be CycloneDX JSON documents. URLs must provide upload-ready files; HTTPS redirects, including to other hosts, are followed up to 5 times. Files larger than 512 MiB are rejected. Pass signed URLs through secrets.'
     required: false
     default: "[]"
 
@@ -128,7 +128,7 @@ inputs:
     default: ""
 
   scan-timeout:
-    description: "Maximum seconds, as a whole number from 1 to 21600, for the Gitleaks scan and SBOM generation together; a scan that exceeds it is stopped and the action fails. Increase for large repos or low-compute runners."
+    description: "Maximum seconds, as a whole number from 1 to 21600, for the Gitleaks scan, SBOM generation and CBOM generation together; a scan that exceeds it is stopped and the action fails. Increase for large repos or low-compute runners."
     required: false
     default: "600"
 
@@ -164,9 +164,9 @@ runs:
         RAW_COMMIT_SHA: ${{ inputs.commit-sha }}
         RAW_BRANCH: ${{ inputs.branch }}
         RAW_LANGUAGES: ${{ inputs.languages }}
-        RAW_SBOM_SPEC: ${{ inputs.sbom-spec-version }}
         RAW_CDN: ${{ inputs.digicert-cdn }}
         RAW_SKIP_SBOM: ${{ inputs.skip-sbom }}
+        RAW_SKIP_CBOM: ${{ inputs.skip-cbom }}
         RAW_SKIP_SARIF: ${{ inputs.skip-sarif }}
         RAW_EXTERNAL_PATHS: ${{ inputs.external-paths }}
         RAW_USE_CHECKSUM: ${{ inputs.use-binary-sha256-checksum }}
@@ -240,8 +240,8 @@ runs:
         DC_INPUT_RELEASED_AT: ${{ inputs.released-at }}
         DC_INPUT_SOURCE: ${{ inputs.source }}
       run: '"$DC_NODE" "$ACTION_DIR/dist/index.js" create-release'
-    # 7b — Gitleaks + SBOM generate (sequential, bounded by scan-timeout) -----
-    - name: Run Gitleaks scan and SBOM generate
+    # 7b — Gitleaks + SBOM + CBOM generate (sequential, bounded by scan-timeout) -
+    - name: Run Gitleaks scan, SBOM and CBOM generate
       shell: bash
       env:
         ACTION_DIR: ${{ github.action_path }}
@@ -271,8 +271,8 @@ runs:
         upload-database: false
         output: ${{ env.DC_SARIF_OUTPUT }}
 
-    # 10b — Show Gitleaks + SBOM results ------------------------------------
-    - name: Check Gitleaks and SBOM generate results
+    # 10b — Show Gitleaks + SBOM + CBOM results -----------------------------
+    - name: Check Gitleaks, SBOM and CBOM generate results
       shell: bash
       env:
         ACTION_DIR: ${{ github.action_path }}
@@ -284,8 +284,8 @@ runs:
       env:
         ACTION_DIR: ${{ github.action_path }}
       run: '"$DC_NODE" "$ACTION_DIR/dist/index.js" package-sarifs'
-    # 11 — Upload scans + SBOM ------------------------------------------------
-    - name: Upload scans and SBOM (sequential)
+    # 11 — Upload scans + SBOM + CBOM -----------------------------------------
+    - name: Upload scans, SBOM and CBOM (sequential)
       if: ${{ always() && steps.normalize_inputs.outcome == 'success' }}
       shell: bash
       env:

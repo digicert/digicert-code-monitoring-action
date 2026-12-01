@@ -65,6 +65,8 @@ const { Transform } = __nccwpck_require__(75);
 const { child } = __nccwpck_require__(128);
 
 const MAX_BYTES = 512 * 1024 * 1024;
+// Uploaded as JSON documents with their own skip switches; every other type is a SARIF scan.
+const DOCUMENT_TYPES = ['SBOM', 'CBOM'];
 
 // The URL itself is the credential, so hide it from logs before any request.
 function mask(url) {
@@ -91,14 +93,15 @@ function entryList(raw) {
   return values;
 }
 
-function parseExternal(raw, skipSbom, skipSarif) {
+function parseExternal(raw, skipSbom, skipSarif, skipCbom = false) {
   const entries = [];
   for (const value of entryList(raw)) {
     if (typeof value !== 'string') throw new Error('Each external-paths entry must be a SCANNER_TYPE:URL string.');
     const separator = value.indexOf(':');
     const type = value.slice(0, separator).trim().toUpperCase();
     if (separator <= 0 || !/^[A-Z][A-Z0-9_]*$/.test(type)) throw new Error('Each external-paths entry must have a valid scanner type and URL.');
-    if ((type === 'SBOM' && skipSbom) || (type !== 'SBOM' && skipSarif)) continue;
+    const skipped = type === 'SBOM' ? skipSbom : type === 'CBOM' ? skipCbom : skipSarif;
+    if (skipped) continue;
     entries.push({ type, url: httpsUrl(value.slice(separator + 1)) });
   }
   return entries;
@@ -148,7 +151,7 @@ async function downloadExternal(entries, runnerTemp, maxBytes = MAX_BYTES) {
   const files = [];
   try {
     for (const [index, entry] of entries.entries()) {
-      const file = child(directory, `${index + 1}-${entry.type}${entry.type === 'SBOM' ? '.json' : '.zip'}`);
+      const file = child(directory, `${index + 1}-${entry.type}${DOCUMENT_TYPES.includes(entry.type) ? '.json' : '.zip'}`);
       mask(entry.url);
       await downloadFile(entry, file, index + 1, maxBytes);
       files.push({ type: entry.type, file });
@@ -161,7 +164,7 @@ async function downloadExternal(entries, runnerTemp, maxBytes = MAX_BYTES) {
   }
 }
 
-module.exports = { httpsUrl, parseExternal, downloadExternal };
+module.exports = { DOCUMENT_TYPES, httpsUrl, parseExternal, downloadExternal };
 
 /***/ }),
 
@@ -260,6 +263,7 @@ const fs = __nccwpck_require__(24);
 const os = __nccwpck_require__(161);
 const path = __nccwpck_require__(760);
 const { exportEnv, run, xargs, child } = __nccwpck_require__(128);
+const { DOCUMENT_TYPES } = __nccwpck_require__(650);
 
 function runLogged(command, args, log, options = {}) {
   const descriptor = fs.openSync(log, 'a');
@@ -280,7 +284,36 @@ function scanJobs(env) {
   const jobs = [];
   if (env.DC_RUN_GITLEAKS === 'true') jobs.push('gitleaks');
   if (env.DC_RUN_SBOM === 'true') jobs.push('sbom');
+  if (env.DC_RUN_CBOM === 'true') jobs.push('cbom');
   return jobs;
+}
+
+// The SBOM and CBOM are both produced by `smctl attest generate --type <type>`.
+function generatedDocuments(env) {
+  return [['sbom', env.DC_RUN_SBOM, env.DC_SBOM_OUTPUT], ['cbom', env.DC_RUN_CBOM, env.DC_CBOM_OUTPUT]]
+    .filter(([, enabled]) => enabled === 'true')
+    .map(([type, , output]) => ({ type, output }));
+}
+
+// smctl releases without `attest generate` print the parent command's help, which has no --type flag.
+function requireAttestGenerate(documents, limits) {
+  const result = run('smctl', ['attest', 'generate', '--help'], { ...limits(), allowFailure: true });
+  if (/--type\b/.test(`${result.stdout}${result.stderr}`)) return;
+  const types = documents.map(({ type }) => type);
+  throw new Error(`The installed smctl does not support 'smctl attest generate --type ${types.join('|')}'. Update smctl (see digicert-cdn) or set ${types.map((type) => `skip-${type}: true`).join(' and ')}.`);
+}
+
+function generateDocument(env, work, limits, { type, output }) {
+  const log = child(work, `${type}.log`);
+  fs.writeFileSync(log, '');
+  try {
+    runLogged('smctl', ['attest', 'generate', '--type', type, '--path', '.', '--output', output], log, { ...limits(), cwd: env.GITHUB_WORKSPACE });
+  } catch (error) {
+    fs.appendFileSync(log, `${error.message}\n`);
+    fs.rmSync(child(env.GITHUB_WORKSPACE, output), { force: true });
+    throw error;
+  }
+  fs.writeFileSync(child(work, `${type}.exit`), '0\n');
 }
 
 function runGitleaks(env, work, limits) {
@@ -318,23 +351,13 @@ function startScans() {
   // One shared budget for every scan, so a hung scanner cannot outlive scan-timeout.
   const deadline = Date.now() + Number(env.DC_INPUT_SCAN_TIMEOUT || '600') * 1000;
   const limits = () => ({ timeout: Math.max(1000, deadline - Date.now()), killSignal: 'SIGKILL' });
-  // Remove a stale SBOM up front so a failure in an earlier scan cannot leave an old file to upload.
-  const sbom = child(env.GITHUB_WORKSPACE, env.DC_SBOM_OUTPUT);
-  if (env.DC_RUN_SBOM === 'true') fs.rmSync(sbom, { force: true });
+  // Remove stale documents up front so a failure in an earlier scan cannot leave an old file to upload.
+  const documents = generatedDocuments(env);
+  for (const { output } of documents) fs.rmSync(child(env.GITHUB_WORKSPACE, output), { force: true });
+  if (documents.length) requireAttestGenerate(documents, limits);
   if (env.DC_RUN_GITLEAKS === 'true') runGitleaks(env, work, limits);
-  if (env.DC_RUN_SBOM === 'true') {
-    const sbomLog = child(work, 'sbom.log');
-    fs.writeFileSync(sbomLog, '');
-    try {
-      runLogged('smctl', ['sbom', 'generate', '--path', '.', '--output', env.DC_SBOM_OUTPUT, '--spec-version', env.DC_INPUT_SBOM_SPEC], sbomLog, { ...limits(), cwd: env.GITHUB_WORKSPACE });
-    } catch (error) {
-      fs.appendFileSync(sbomLog, `${error.message}\n`);
-      fs.rmSync(sbom, { force: true });
-      throw error;
-    }
-    fs.writeFileSync(child(work, 'sbom.exit'), '0\n');
-  }
-  console.log('Requested scans and SBOM generation completed.');
+  for (const document of documents) generateDocument(env, work, limits, document);
+  console.log('Requested scans, SBOM and CBOM generation completed.');
 }
 
 function resolveLanguages() {
@@ -373,12 +396,14 @@ function resolveLanguages() {
   console.log(`CodeQL build-mode: ${mode}; scanning: ${output || '<none matching this mode>'}`);
 }
 
+const labels = { gitleaks: 'Gitleaks scan', sbom: 'SBOM generate', cbom: 'CBOM generate' };
+
 function verifyScans() {
   const work = process.env.DC_BG_WORK_DIR;
   let failed = false;
   for (const name of scanJobs(process.env)) {
-    const label = name === 'sbom' ? 'SBOM generate' : 'Gitleaks scan';
-    console.log(`----- ${name === 'sbom' ? 'sbom generate' : name} -----`);
+    const label = labels[name];
+    console.log(`----- ${name === 'gitleaks' ? name : `${name} generate`} -----`);
     const log = child(work, `${name}.log`);
     if (fs.existsSync(log)) process.stdout.write(fs.readFileSync(log, 'utf8'));
     const marker = child(work, `${name}.exit`);
@@ -433,28 +458,44 @@ function packageSarifs() {
   }
 }
 
+// smctl rejects a CBOM with no cryptographic-asset component, and a repository can legitimately have none.
+function lacksCryptoAssets(file) {
+  try {
+    const { components } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return !(Array.isArray(components) && components.some((component) => component?.type === 'cryptographic-asset'));
+  } catch {
+    return false;
+  }
+}
+
 function uploadTargets(env) {
   const targets = [];
   const addSarif = (name, file, scanner, required) => targets.push({ name, file, required, args: ['scan', 'upload', '--file', file, '--release-id', env.DC_RELEASE_ID, '--scanner-type', scanner, '--ref-branch', env.DC_REF_NAME || '', '--commit-sha', env.DC_COMMIT_SHA || ''] });
   const external = JSON.parse(env.DC_EXTERNAL_ARTIFACTS || '[]');
-  const addSbom = (file, required) => targets.push({ name: 'SBOM', file, required, args: ['sbom', 'upload', '--file', file, '--release-id', env.DC_RELEASE_ID, '--commit-sha', env.DC_COMMIT_SHA || '', '--ref-branch', env.DC_REF_NAME || ''] });
+  const addDocument = (type, file, required, skipReason) => targets.push({ name: type.toUpperCase(), file, required, skipReason, args: ['attest', 'upload', '--type', type, '--file', file, '--release-id', env.DC_RELEASE_ID, '--commit-sha', env.DC_COMMIT_SHA || '', '--ref-branch', env.DC_REF_NAME || ''] });
   if (env.DC_RUN_CODEQL === 'true') addSarif('CodeQL SARIF', env.DC_CODEQL_SCAN_ZIP, 'CODEQL', false);
   if (env.DC_RUN_GITLEAKS === 'true') addSarif('Gitleaks SARIF', env.DC_GITLEAKS_SCAN_ZIP, 'GITLEAKS', false);
   if (env.DC_SKIP_SARIF !== 'true') {
-    for (const artifact of external.filter((item) => item.type !== 'SBOM')) addSarif(`External ${artifact.type} SARIF`, artifact.file, artifact.type, true);
+    for (const artifact of external.filter((item) => !DOCUMENT_TYPES.includes(item.type))) addSarif(`External ${artifact.type} SARIF`, artifact.file, artifact.type, true);
   }
-  if (env.DC_RUN_SBOM === 'true') addSbom(env.DC_SBOM_OUTPUT, false);
+  if (env.DC_RUN_SBOM === 'true') addDocument('sbom', env.DC_SBOM_OUTPUT, false);
   if (env.DC_SKIP_SBOM !== 'true') {
-    for (const artifact of external.filter((item) => item.type === 'SBOM')) addSbom(artifact.file, true);
+    for (const artifact of external.filter((item) => item.type === 'SBOM')) addDocument('sbom', artifact.file, true);
+  }
+  if (env.DC_RUN_CBOM === 'true') addDocument('cbom', env.DC_CBOM_OUTPUT, false, (file) => lacksCryptoAssets(file) ? 'CBOM contains no cryptographic assets' : '');
+  if (env.DC_SKIP_CBOM !== 'true') {
+    for (const artifact of external.filter((item) => item.type === 'CBOM')) addDocument('cbom', artifact.file, true);
   }
   return targets;
 }
 
-function uploadTarget({ name, file, args, required }) {
+function uploadTarget({ name, file, args, required, skipReason }) {
   console.log(`--- Upload: ${name} ---`);
   if (required) {
     try { externalFile(file || '', name); } catch (error) { console.error(error.message); return false; }
   } else if (!fs.existsSync(file)) { console.log(`No ${name} file found; skipping.`); return true; }
+  const reason = skipReason?.(file);
+  if (reason) { console.log(`${reason}; skipping.`); return true; }
   const result = run('smctl', args, { allowFailure: true });
   if (result.stdout) process.stdout.write(result.stdout);
   if (result.stderr) process.stderr.write(result.stderr);
@@ -472,15 +513,15 @@ function removeExternal(env) {
 }
 
 function uploadAll(env) {
-  if (env.DC_SKIP_SARIF === 'true' && env.DC_SKIP_SBOM === 'true') {
-    console.log('SARIF and SBOM uploads skipped.');
+  if (env.DC_SKIP_SARIF === 'true' && env.DC_SKIP_SBOM === 'true' && env.DC_SKIP_CBOM === 'true') {
+    console.log('SARIF, SBOM and CBOM uploads skipped.');
     return;
   }
   if (!env.DC_RELEASE_ID) throw new Error('No RELEASE_ID available; cannot upload.');
   const results = uploadTargets(env).map(uploadTarget);
   const failed = results.some((result) => !result);
   if (failed) throw new Error('One or more uploads failed.');
-  console.log(`All scans and SBOM uploaded to release ${env.DC_RELEASE_ID}.`);
+  console.log(`All scans, SBOM and CBOM uploaded to release ${env.DC_RELEASE_ID}.`);
 }
 
 function upload() {
@@ -528,11 +569,13 @@ function scanTimeoutInput(env) {
 
 function artifactInputs(env) {
   const skipSbom = (env.RAW_SKIP_SBOM || 'false').trim().toLowerCase();
+  const skipCbom = (env.RAW_SKIP_CBOM || 'false').trim().toLowerCase();
   const skipSarif = (env.RAW_SKIP_SARIF || 'false').trim().toLowerCase();
   if (!['true', 'false'].includes(skipSbom)) throw new Error("Invalid skip-sbom input (use true|false).");
+  if (!['true', 'false'].includes(skipCbom)) throw new Error("Invalid skip-cbom input (use true|false).");
   if (!['true', 'false'].includes(skipSarif)) throw new Error("Invalid skip-sarif input (use true|false).");
-  const entries = parseExternal(env.RAW_EXTERNAL_PATHS, skipSbom === 'true', skipSarif === 'true');
-  return { skipSbom, skipSarif, entries };
+  const entries = parseExternal(env.RAW_EXTERNAL_PATHS, skipSbom === 'true', skipSarif === 'true', skipCbom === 'true');
+  return { skipSbom, skipCbom, skipSarif, entries };
 }
 
 async function normalizeInputs() {
@@ -553,18 +596,17 @@ async function normalizeInputs() {
     ['COMMIT_SHA', 'commit-sha'], ['BRANCH', 'branch'],
   ];
   for (const [field, name] of fields) rejectControls(env[`RAW_${field}`] || '', name);
-  const { skipSbom, skipSarif, entries } = artifactInputs(env);
+  const { skipSbom, skipCbom, skipSarif, entries } = artifactInputs(env);
   const hasCodeql = entries.some((entry) => entry.type === 'CODEQL');
   const hasGitleaks = entries.some((entry) => entry.type === 'GITLEAKS');
   const hasSbom = entries.some((entry) => entry.type === 'SBOM');
+  const hasCbom = entries.some((entry) => entry.type === 'CBOM');
   const languages = skipSarif === 'true' || hasCodeql ? '' : (env.RAW_LANGUAGES || '').toLowerCase().replace(/[\t\n\v\f\r ]/g, '');
   const tokens = languages.split(',');
   if (tokens.at(-1) === '') tokens.pop();
   if (languages && tokens.some((language) => !/^[a-z-]{1,32}$/.test(language))) {
     throw new Error('Invalid language identifier (use [a-z-]{1,32}, comma-separated).');
   }
-  const spec = skipSbom === 'true' || hasSbom ? '1.6' : xargs(env.RAW_SBOM_SPEC || '1.6');
-  if (!['1.5', '1.6'].includes(spec)) throw new Error(`Invalid sbom-spec-version: '${spec}' (use 1.5 or 1.6).`);
   let cdn = xargs(env.RAW_CDN || '');
   rejectControls(cdn, 'digicert-cdn');
   if (!cdn.startsWith('https://')) throw new Error(`Invalid digicert-cdn: '${cdn}' must use HTTPS.`);
@@ -574,7 +616,6 @@ async function normalizeInputs() {
 
   exportEnv('DC_INPUT_HOST', host);
   exportEnv('DC_INPUT_WITH_RELEASE', withRelease);
-  exportEnv('DC_INPUT_SBOM_SPEC', spec);
   exportEnv('DC_INPUT_CDN', cdn);
   exportEnv('DC_INPUT_USE_CHECKSUM', tools.useChecksum);
   exportEnv('DC_INPUT_CACHE_VERSION', tools.cacheVersion);
@@ -584,11 +625,13 @@ async function normalizeInputs() {
   for (const [field] of fields) exportEnv(`DC_INPUT_${field}`, env[`RAW_${field}`] || '');
   exportEnv('DC_INPUT_LANGUAGES', languages);
   exportEnv('DC_SKIP_SBOM', skipSbom);
+  exportEnv('DC_SKIP_CBOM', skipCbom);
   exportEnv('DC_SKIP_SARIF', skipSarif);
   // An external file of a type replaces its generation; skip disables it entirely.
   exportEnv('DC_RUN_CODEQL', String(skipSarif !== 'true' && !hasCodeql));
   exportEnv('DC_RUN_GITLEAKS', String(skipSarif !== 'true' && !hasGitleaks));
   exportEnv('DC_RUN_SBOM', String(skipSbom !== 'true' && !hasSbom));
+  exportEnv('DC_RUN_CBOM', String(skipCbom !== 'true' && !hasCbom));
   exportEnv('DC_EXTERNAL_ARTIFACTS', JSON.stringify(externalFiles));
 }
 
@@ -614,6 +657,7 @@ function resolveContext() {
     DC_CODEQL_SCAN_ZIP: 'codeql-scan.zip',
     DC_GITLEAKS_SCAN_ZIP: 'gitleaks-scan.zip',
     DC_SBOM_OUTPUT: 'sbom.cdx.json',
+    DC_CBOM_OUTPUT: 'cbom.cdx.json',
   };
   for (const [name, value] of Object.entries(values)) exportEnv(name, value);
 }
