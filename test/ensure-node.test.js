@@ -91,7 +91,7 @@ test('uses a Node.js 20 or newer already on PATH without downloading anything', 
       assert.equal(result.status, 0, result.stderr);
       assert.equal(result.exported, `DC_NODE=${path.join(data.bin, 'node')}\n`, version);
       assert.deepEqual(result.downloads, [], version);
-      assert.match(result.stdout, new RegExp(`Using Node.js v${version}`));
+      assert.ok(result.stdout.includes(`Using Node.js v${version}`), `${version}: ${result.stdout}`);
     } finally { data.cleanup(); }
   }
 });
