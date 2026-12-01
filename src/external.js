@@ -8,6 +8,8 @@ const { Transform } = require('node:stream');
 const { child } = require('./common');
 
 const MAX_BYTES = 512 * 1024 * 1024;
+// Uploaded as JSON documents with their own skip switches; every other type is a SARIF scan.
+const DOCUMENT_TYPES = ['SBOM', 'CBOM'];
 
 // The URL itself is the credential, so hide it from logs before any request.
 function mask(url) {
@@ -34,14 +36,15 @@ function entryList(raw) {
   return values;
 }
 
-function parseExternal(raw, skipSbom, skipSarif) {
+function parseExternal(raw, skipSbom, skipSarif, skipCbom = false) {
   const entries = [];
   for (const value of entryList(raw)) {
     if (typeof value !== 'string') throw new Error('Each external-paths entry must be a SCANNER_TYPE:URL string.');
     const separator = value.indexOf(':');
     const type = value.slice(0, separator).trim().toUpperCase();
     if (separator <= 0 || !/^[A-Z][A-Z0-9_]*$/.test(type)) throw new Error('Each external-paths entry must have a valid scanner type and URL.');
-    if ((type === 'SBOM' && skipSbom) || (type !== 'SBOM' && skipSarif)) continue;
+    const skipped = type === 'SBOM' ? skipSbom : type === 'CBOM' ? skipCbom : skipSarif;
+    if (skipped) continue;
     entries.push({ type, url: httpsUrl(value.slice(separator + 1)) });
   }
   return entries;
@@ -91,7 +94,7 @@ async function downloadExternal(entries, runnerTemp, maxBytes = MAX_BYTES) {
   const files = [];
   try {
     for (const [index, entry] of entries.entries()) {
-      const file = child(directory, `${index + 1}-${entry.type}${entry.type === 'SBOM' ? '.json' : '.zip'}`);
+      const file = child(directory, `${index + 1}-${entry.type}${DOCUMENT_TYPES.includes(entry.type) ? '.json' : '.zip'}`);
       mask(entry.url);
       await downloadFile(entry, file, index + 1, maxBytes);
       files.push({ type: entry.type, file });
@@ -104,4 +107,4 @@ async function downloadExternal(entries, runnerTemp, maxBytes = MAX_BYTES) {
   }
 }
 
-module.exports = { httpsUrl, parseExternal, downloadExternal };
+module.exports = { DOCUMENT_TYPES, httpsUrl, parseExternal, downloadExternal };

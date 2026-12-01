@@ -2,7 +2,7 @@
 
 Automate and secure your application code workflows with DigiCert® Software Trust Manager code monitoring integrated into GitHub Actions.
 
-This feature enables continuous, automated code security scanning and software transparency directly within your CI/CD pipelines. It leverages CodeQL for multi-language analysis with automatic language detection, Gitleaks for secret scanning, and generates CycloneDX SBOMs via `smctl`, providing deep visibility into your software components and dependencies.
+This feature enables continuous, automated code security scanning and software transparency directly within your CI/CD pipelines. It leverages CodeQL for multi-language analysis with automatic language detection, Gitleaks for secret scanning, and generates CycloneDX SBOMs and CBOMs via `smctl`, providing deep visibility into your software components, dependencies, and cryptographic assets.
 
 Scan results are securely transmitted to DigiCert release monitoring for centralized analysis and management, while release tracking allows you to associate scans with specific application versions, helping strengthen your software supply chain security and compliance posture.
 
@@ -12,14 +12,14 @@ Scan results are securely transmitted to DigiCert release monitoring for central
 - Creates a `RELEASED` release for release-aligned scans.
 - Performs CodeQL analysis with explicitly supplied or GitHub-detected languages.
 - Performs Gitleaks secret scanning.
-- Generates SBOMs in CycloneDX format using `smctl` for dependency visibility.
-- Securely uploads CodeQL and Gitleaks SARIF results to the release.
+- Generates SBOMs and CBOMs in CycloneDX format using `smctl` for dependency and cryptographic asset visibility.
+- Securely uploads CodeQL and Gitleaks SARIF results, the SBOM, and the CBOM to the release.
 
 **The DigiCert code monitoring action allows you to:**
 
 - Automate multi-language security scanning without manual configuration.
 - Detect secrets with Gitleaks.
-- Gain visibility into your software supply chain through SBOM generation.
+- Gain visibility into your software supply chain through SBOM and CBOM generation.
 - Centralize scan results within DigiCert release monitoring for analysis and management.
 - Integrate security scanning seamlessly into GitHub Actions workflows.
 - Align security scans with your release lifecycle for better traceability.
@@ -33,6 +33,7 @@ Before you begin, review the following prerequisites:
 - The runner is Linux x64. GitHub-hosted `ubuntu-latest` is recommended.
 - The runner can reach the DigiCert host, DigiCert CDN, GitHub, and GitHub release downloads.
 - The runner provides Bash, `curl`, `gh`, `jq`, `openssl`, `sha256sum`, `zip`, and `git`.
+- SBOM and CBOM generation and upload use `smctl attest generate` and `smctl attest upload`. The action fails with a hint if the downloaded `smctl` does not include them. Use an `smctl` release that does (see `digicert-cdn`), or set `skip-sbom` and `skip-cbom` to `true`.
 - Required permissions are configured: `contents: read` and `actions: read`.
 
 **Note:** `security-events: write` permission is not required because CodeQL uploads are disabled (CodeQL uses `upload: false`) and results are sent through `smctl`.
@@ -56,7 +57,7 @@ Before you begin, review the following prerequisites:
 - Auto-detection skips `C`/`C++` because this action has no manual-build step. An explicit `languages: c-cpp` override is analyzed with CodeQL build-mode `none` (no traced build); use a dedicated CodeQL workflow with a manual build if you need traced C/C++ analysis.
 - CodeQL runs a single build-mode per run. Repos with only build-free languages (js/ts, python, ruby, java, c#) use `none`; repos with only `go`/`swift` auto-use `autobuild`. For a repo that mixes both, `codeql-build-mode` picks which group to scan (default `none`).
 - Use `ubuntu-latest-xl` or another larger Linux x64 runner for large codebases.
-- Increase `scan-timeout` for repositories that need more time for Gitleaks and SBOM generation.
+- Increase `scan-timeout` for repositories that need more time for Gitleaks, SBOM, and CBOM generation.
 
 ### Maintenance
 
@@ -125,14 +126,17 @@ Use an existing workflow file or create a new one.
 | `release-node-id` | No | Empty | Optional release metadata shortcut |
 | `released-at` | No | Empty | Optional release metadata shortcut; defaults to the current time when a timestamp is required and none is provided |
 | `source` | No | `GITHUB_ACTION` | Release source label (`GITHUB` or `GITHUB_ACTION`) |
-| `digicert-cdn` | No | DigiCert CDN | HTTPS URL for `smctl` |
-| `sbom-spec-version` | No | `1.6` | CycloneDX version: `1.5` or `1.6` |
+| `digicert-cdn` | No | DigiCert CDN | HTTPS URL for `smctl`. The downloaded `smctl` must include `attest generate` and `attest upload` for SBOM and CBOM |
+| `skip-sbom` | No | `false` | Skip SBOM generation and upload, including external `SBOM` files |
+| `skip-cbom` | No | `false` | Skip CBOM generation and upload, including external `CBOM` files |
+| `skip-sarif` | No | `false` | Skip the CodeQL and Gitleaks scans and all SARIF uploads, including external files |
+| `external-paths` | No | `[]` | Files to upload instead of generating them: one `SCANNER_TYPE:HTTPS_URL` per line (a JSON array of the same strings is also accepted). See [SBOM, CBOM, and external files](#sbom-cbom-and-external-files) |
 | `use-github-caching-service` | No | `true` | Cache `smctl` and Gitleaks |
 | `use-binary-sha256-checksum` | No | `true` | Verify downloaded and cached `smctl` against the CDN checksum and key the cache on it; the action fails if the checksum is unavailable or mismatched. Set `false` only to explicitly accept unverified downloads |
 | `cache-version` | No | `0.0.0-0` | Manual `smctl` cache-busting value (`[A-Za-z0-9._-]`) |
 | `gitleaks-version` | No | `8.18.4` | Gitleaks version to download (`X.Y.Z`) |
 | `codeql-tools-version` | No | Empty | Optional CodeQL CLI bundle version |
-| `scan-timeout` | No | `600` | Maximum wait time for background scans, in seconds |
+| `scan-timeout` | No | `600` | Maximum time, in seconds (1 to 21600), for the Gitleaks scan, SBOM generation, and CBOM generation together; a scan that exceeds it is stopped and the action fails |
 
 Add the following snippet to your `jobs.scan.steps` workflow file for a build scan. `name` is intentionally omitted here — when `with-release` is `false` (the default) and `name` is not passed, the action auto-resolves it to `<workflow>-<event>`. When `with-release: true`, an omitted `name` resolves to the repository name and an omitted `tag` resolves to the triggering tag ref, if the workflow was triggered by a tag push; otherwise `tag` must be passed explicitly.
 
@@ -340,6 +344,25 @@ Example:
     github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
+### SBOM, CBOM, and external files
+
+The action generates a CycloneDX SBOM and a CBOM (cryptographic bill of materials) with `smctl attest generate` and uploads them to the release with `smctl attest upload`. A generated CBOM that contains no cryptographic assets is not uploaded, and the run still succeeds.
+
+- Set `skip-sbom: true` or `skip-cbom: true` to skip that document, including any external file of the same type.
+- To upload a file you already have instead of generating it, pass it in `external-paths`. An external file replaces the generated one of its type, and `SBOM` and `CBOM` files must be CycloneDX JSON documents. Any other type, such as `CODEQL` or `GITLEAKS`, is uploaded as a SARIF ZIP.
+- URLs must use HTTPS. Redirects are followed up to 5 times, and files larger than 512 MiB are rejected. A signed URL is a credential: pass it through a secret, never hardcode it in the workflow.
+
+```yaml
+- uses: digicert/digicert-code-monitoring-action@v2
+  with:
+    host: https://one.digicert.com
+    api-key: ${{ secrets.DC_API_KEY }}
+    external-paths: |
+      CBOM:${{ secrets.CBOM_URL }}
+```
+
+An external `CBOM` file is always passed to `smctl`, even if it has no cryptographic assets. If `smctl` rejects it, the upload fails and so does the run.
+
 ## Troubleshooting
 
 ### Quick diagnosis
@@ -358,6 +381,7 @@ Example:
 | **Checksum mismatch** | Downloaded or cached `smctl` does not match the CDN checksum | Retry and verify the DigiCert CDN; do not bypass the mismatch. |
 | **Could not fetch smctl.sha256** | CDN checksum file unavailable or malformed | Verify `digicert-cdn` and network access. Only set `use-binary-sha256-checksum: false` if you accept running an unverified binary. |
 | **Failed to detect repository languages** | `github-token` cannot read the repository or the GitHub API is unavailable | Grant `contents: read`, or set `languages` explicitly. |
+| **smctl does not support `attest generate`** | The downloaded `smctl` predates the SBOM and CBOM `attest` commands | Use an `smctl` release that includes them (see `digicert-cdn`), or set `skip-sbom` and `skip-cbom` to `true`. |
 | **Background scan timeout** | Large repository or limited runner | Increase `scan-timeout` or use a larger Linux x64 runner. |
 | **Release creation failed** | Invalid credentials, host, or repository context | Check the DigiCert host, API key, permissions, and `smctl` output. |
 | **Upload failed** | Authentication, network, or release problem | Review the failing upload output and verify the release ID. |

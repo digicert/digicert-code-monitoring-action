@@ -32,11 +32,13 @@ function scanTimeoutInput(env) {
 
 function artifactInputs(env) {
   const skipSbom = (env.RAW_SKIP_SBOM || 'false').trim().toLowerCase();
+  const skipCbom = (env.RAW_SKIP_CBOM || 'false').trim().toLowerCase();
   const skipSarif = (env.RAW_SKIP_SARIF || 'false').trim().toLowerCase();
   if (!['true', 'false'].includes(skipSbom)) throw new Error("Invalid skip-sbom input (use true|false).");
+  if (!['true', 'false'].includes(skipCbom)) throw new Error("Invalid skip-cbom input (use true|false).");
   if (!['true', 'false'].includes(skipSarif)) throw new Error("Invalid skip-sarif input (use true|false).");
-  const entries = parseExternal(env.RAW_EXTERNAL_PATHS, skipSbom === 'true', skipSarif === 'true');
-  return { skipSbom, skipSarif, entries };
+  const entries = parseExternal(env.RAW_EXTERNAL_PATHS, skipSbom === 'true', skipSarif === 'true', skipCbom === 'true');
+  return { skipSbom, skipCbom, skipSarif, entries };
 }
 
 async function normalizeInputs() {
@@ -57,18 +59,17 @@ async function normalizeInputs() {
     ['COMMIT_SHA', 'commit-sha'], ['BRANCH', 'branch'],
   ];
   for (const [field, name] of fields) rejectControls(env[`RAW_${field}`] || '', name);
-  const { skipSbom, skipSarif, entries } = artifactInputs(env);
+  const { skipSbom, skipCbom, skipSarif, entries } = artifactInputs(env);
   const hasCodeql = entries.some((entry) => entry.type === 'CODEQL');
   const hasGitleaks = entries.some((entry) => entry.type === 'GITLEAKS');
   const hasSbom = entries.some((entry) => entry.type === 'SBOM');
+  const hasCbom = entries.some((entry) => entry.type === 'CBOM');
   const languages = skipSarif === 'true' || hasCodeql ? '' : (env.RAW_LANGUAGES || '').toLowerCase().replace(/[\t\n\v\f\r ]/g, '');
   const tokens = languages.split(',');
   if (tokens.at(-1) === '') tokens.pop();
   if (languages && tokens.some((language) => !/^[a-z-]{1,32}$/.test(language))) {
     throw new Error('Invalid language identifier (use [a-z-]{1,32}, comma-separated).');
   }
-  const spec = skipSbom === 'true' || hasSbom ? '1.6' : xargs(env.RAW_SBOM_SPEC || '1.6');
-  if (!['1.5', '1.6'].includes(spec)) throw new Error(`Invalid sbom-spec-version: '${spec}' (use 1.5 or 1.6).`);
   let cdn = xargs(env.RAW_CDN || '');
   rejectControls(cdn, 'digicert-cdn');
   if (!cdn.startsWith('https://')) throw new Error(`Invalid digicert-cdn: '${cdn}' must use HTTPS.`);
@@ -78,7 +79,6 @@ async function normalizeInputs() {
 
   exportEnv('DC_INPUT_HOST', host);
   exportEnv('DC_INPUT_WITH_RELEASE', withRelease);
-  exportEnv('DC_INPUT_SBOM_SPEC', spec);
   exportEnv('DC_INPUT_CDN', cdn);
   exportEnv('DC_INPUT_USE_CHECKSUM', tools.useChecksum);
   exportEnv('DC_INPUT_CACHE_VERSION', tools.cacheVersion);
@@ -88,11 +88,13 @@ async function normalizeInputs() {
   for (const [field] of fields) exportEnv(`DC_INPUT_${field}`, env[`RAW_${field}`] || '');
   exportEnv('DC_INPUT_LANGUAGES', languages);
   exportEnv('DC_SKIP_SBOM', skipSbom);
+  exportEnv('DC_SKIP_CBOM', skipCbom);
   exportEnv('DC_SKIP_SARIF', skipSarif);
   // An external file of a type replaces its generation; skip disables it entirely.
   exportEnv('DC_RUN_CODEQL', String(skipSarif !== 'true' && !hasCodeql));
   exportEnv('DC_RUN_GITLEAKS', String(skipSarif !== 'true' && !hasGitleaks));
   exportEnv('DC_RUN_SBOM', String(skipSbom !== 'true' && !hasSbom));
+  exportEnv('DC_RUN_CBOM', String(skipCbom !== 'true' && !hasCbom));
   exportEnv('DC_EXTERNAL_ARTIFACTS', JSON.stringify(externalFiles));
 }
 
@@ -118,6 +120,7 @@ function resolveContext() {
     DC_CODEQL_SCAN_ZIP: 'codeql-scan.zip',
     DC_GITLEAKS_SCAN_ZIP: 'gitleaks-scan.zip',
     DC_SBOM_OUTPUT: 'sbom.cdx.json',
+    DC_CBOM_OUTPUT: 'cbom.cdx.json',
   };
   for (const [name, value] of Object.entries(values)) exportEnv(name, value);
 }

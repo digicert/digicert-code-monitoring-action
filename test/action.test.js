@@ -29,13 +29,13 @@ test('composite conditions read Node-computed run flags only on uses steps', () 
   for (const [name, flag] of [['Initialize CodeQL', 'CODEQL'], ['Perform CodeQL Analysis', 'CODEQL']]) {
     assert.ok(section(name)?.includes(`env.DC_RUN_${flag} == 'true'`), name);
   }
-  for (const name of ['Download and verify gitleaks', 'Run Gitleaks scan and SBOM generate', 'Resolve CodeQL languages', 'Check Gitleaks and SBOM generate results']) {
+  for (const name of ['Download and verify gitleaks', 'Run Gitleaks scan, SBOM and CBOM generate', 'Resolve CodeQL languages', 'Check Gitleaks, SBOM and CBOM generate results']) {
     assert.doesNotMatch(section(name), /^      if:/m, name);
   }
   assert.equal(section('Restore gitleaks from cache'), undefined, 'Gitleaks is never restored from a cache');
   assert.doesNotMatch(action, /GITLEAKS_CACHE_KEY|GITLEAKS_TOOL_CACHE_ROOT|background/i);
   assert.doesNotMatch(action, /DC_HAS_EXTERNAL_|DC_SKIP_/);
-  for (const name of ['Package each SARIF independently', 'Upload scans and SBOM (sequential)']) {
+  for (const name of ['Package each SARIF independently', 'Upload scans, SBOM and CBOM (sequential)']) {
     assert.match(section(name), /always\(\) && steps\.normalize_inputs\.outcome == 'success'/, name);
   }
 });
