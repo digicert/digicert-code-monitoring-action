@@ -112,19 +112,19 @@ Use an existing workflow file or create a new one.
 | --- | --- | --- | --- |
 | `host` | Yes | | HTTPS DigiCert host URL, for example `https://one.digicert.com` (contact support if unsure) |
 | `api-key` | Yes | | Store in GitHub Secrets; never hardcode |
-| `name` | No | `<workflow>-<event>`, or repository name when `with-release` is `true` | Auto-resolved when omitted |
-| `with-release` | No | `false` | Link to a release version; creates a `RELEASED` release |
+| `name` | No | `<workflow>-<event>`, or repository name when `with-release` is `true` | Auto-resolved when omitted; release mode appends the tag |
+| `with-release` | No | `false` | Link to a release version; creates or reuses a `RELEASED` release |
 | `tag` | No | | Auto-resolved from a tag-push ref when `with-release` is `true` and omitted; otherwise required |
-| `dc-release-id` | No | Empty | Optional pre-created DCOne release id; when provided the action reuses it directly and skips `smctl release create` (no verification call) |
-| `commit-sha` | No | Empty (triggering commit) | Commit SHA override used for checkout and as the commit for release creation, build-scan release metadata, and all uploads |
-| `branch` | No | Empty (triggering branch) | Branch override used for checkout (when `commit-sha` is not set) and as the source/ref branch for release creation and uploads |
+| `dc-release-id` | No | Empty | Legacy override for a pre-created DCOne release ID; when provided the action uses it directly and skips automatic resolve/reuse |
+| `commit-sha` | No | Empty (smctl-resolved commit) | Optional commit override used for checkout, release/build metadata, and all uploads |
+| `branch` | No | Empty (smctl-resolved branch) | Optional branch override used for checkout and as the source/ref branch for release creation and uploads |
 | `languages` | No | Empty | Comma-separated CodeQL language override |
 | `codeql-build-mode` | No | `none` | Preferred build-mode for mixed repos: `none` (js/ts, python, ruby, java, c#) or `autobuild` (go, swift). Single-group repos auto-select |
-| `github-token` | No | `${{ github.token }}` | Token for GitHub API calls |
-| `release-url` | No | Empty | Optional release metadata shortcut |
-| `release-node-id` | No | Empty | Optional release metadata shortcut |
-| `released-at` | No | Empty | Optional release metadata shortcut; defaults to the current time when a timestamp is required and none is provided |
-| `source` | No | `GITHUB_ACTION` | Release source label (`GITHUB` or `GITHUB_ACTION`) |
+| `github-token` | No | `${{ github.token }}` | Token for smctl GitHub context/release metadata discovery and language detection; grant `contents: read` |
+| `release-url` | No | Empty | Deprecated; used only by the legacy `smctl release create` fallback |
+| `release-node-id` | No | Empty | Deprecated; used only by the legacy `smctl release create` fallback |
+| `released-at` | No | Empty | Deprecated; used only by the legacy `smctl release create` fallback |
+| `source` | No | `GITHUB_ACTION` | Deprecated; used only by the legacy `smctl release create` fallback |
 | `digicert-cdn` | No | DigiCert CDN | HTTPS URL for `smctl` |
 | `sbom-spec-version` | No | `1.6` | CycloneDX version: `1.5` or `1.6` |
 | `use-github-caching-service` | No | `true` | Cache `smctl` and Gitleaks |
@@ -134,7 +134,7 @@ Use an existing workflow file or create a new one.
 | `codeql-tools-version` | No | Empty | Optional CodeQL CLI bundle version |
 | `scan-timeout` | No | `600` | Maximum wait time for background scans, in seconds |
 
-Add the following snippet to your `jobs.scan.steps` workflow file for a build scan. `name` is intentionally omitted here — when `with-release` is `false` (the default) and `name` is not passed, the action auto-resolves it to `<workflow>-<event>`. When `with-release: true`, an omitted `name` resolves to the repository name and an omitted `tag` resolves to the triggering tag ref, if the workflow was triggered by a tag push; otherwise `tag` must be passed explicitly.
+Add the following snippet to your `jobs.scan.steps` workflow file for a build scan. `name` is intentionally omitted here — when `with-release` is `false` (the default) and `name` is not passed, the action auto-resolves it to `<workflow>-<event>`. When `with-release: true`, an omitted `name` resolves to the repository name and an omitted `tag` is discovered from a tag-push or published-release event; otherwise `tag` must be passed explicitly.
 
 ```yaml
 steps:
@@ -271,9 +271,29 @@ jobs:
           host: https://one.digicert.com
           api-key: ${{ secrets.DC_API_KEY }}
           with-release: true
-          name: ${{ github.event.repository.name }}
-          tag: ${{ github.ref_name }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+```
+
+Alternatively, run on the GitHub Release `published` event. Use either this trigger or the tag-push trigger for a given release process; enabling both can start competing jobs for the same tag.
+
+```yaml
+name: DigiCert Code Scan
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: digicert/digicert-code-monitoring-action@v2
+        with:
+          host: https://one.digicert.com
+          api-key: ${{ secrets.DC_API_KEY }}
+          with-release: true
 ```
 
 ### Pull request scanning (pre-merge validation)
@@ -322,9 +342,13 @@ jobs:
 
 ### Release mode
 
-When `with-release: true`, the release name is built as `<name>-<tag>`. If `name` is omitted, it resolves to the repository name. If `tag` is omitted and the workflow was triggered by a tag push (`refs/tags/<tag>`), it resolves to that tag; otherwise `tag` must be passed explicitly.
+When `with-release: true`, the action runs `smctl release resolve --release --output-json`. SMCTL discovers repository, tag, commit, and available GitHub Release metadata from the checked-out repository and GitHub Actions event context, then creates a DigiCert release or reuses the matching release for that repository, tag, and commit. The action uses the resolved commit and source branch for subsequent scan and SBOM uploads. If `name` is omitted, the release name defaults to `<repository>-<tag>`; if `tag` is omitted on a tag-push or published-release event, it is discovered from the event context. Other triggers must provide `tag`.
 
-When `dc-release-id` is provided, the action reuses that release id directly for all uploads and skips `smctl release create` (no verification call is made). The caller is responsible for ensuring the provided release id is valid.
+Build scans also use `smctl release resolve --output-json` to create a `BUILD_ONLY` record. The action passes an explicit `commit-sha` or `branch` only when the corresponding input is set; otherwise SMCTL resolves them from the checked-out repository and event context.
+
+When `dc-release-id` is provided, the action uses that release ID directly for uploads and skips automatic resolution. This compatibility override is not verified; the caller must ensure it is valid. The deprecated `release-url`, `release-node-id`, `released-at`, and `source` inputs are only used when the downloaded smctl version lacks `release resolve`.
+
+The default `github-token` is `${{ github.token }}`. Ensure the workflow grants `contents: read`; no separately generated personal access token is required for normal repository event context discovery.
 
 Example:
 
@@ -337,7 +361,6 @@ Example:
     with-release: true
     name: my-scan-name
     tag: v1.2.3
-    github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 ## Troubleshooting
