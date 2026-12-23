@@ -222,7 +222,10 @@ test('release mode resolves and reuses a release from smctl JSON', () => {
       DC_INPUT_COMMIT_SHA: '',
       DC_INPUT_BRANCH: '',
       DC_REPO: 'sample-repo',
-      DC_REF: 'refs/tags/v1.2.3',
+      DC_TRIGGER_EVENT: 'release',
+      DC_TRIGGER_TAG: 'v1.2.3',
+      DC_TRIGGER_BRANCH: '',
+      DC_TRIGGER_COMMIT: '',
       DC_REF_NAME: 'v1.2.3',
       GITHUB_REPOSITORY_ID: '123456',
       GITHUB_SHA: 'release-event-default-branch-sha',
@@ -273,6 +276,33 @@ test('build-only resolve preserves action name defaults and explicit context ove
     assert.equal(args[args.indexOf('--source-branch') + 1], 'release-branch');
     assert.match(result.exported, /DC_COMMIT_SHA<<[^\n]+\noverride-sha\n/);
     assert.doesNotMatch(result.exported, /DC_REF_NAME<<[^\n]+\nrelease-branch\n/);
+  } finally { data.cleanup(); }
+});
+
+test('build-only resolve forwards trigger branch and commit and keeps the upload branch', () => {
+  const data = fixture();
+  try {
+    const result = data.execute('create-release', {
+      SMCTL_RESOLVE_SUPPORTED: 'true',
+      SMCTL_RESPONSE: JSON.stringify({ releaseId: 'build-7', commitSha: 'merge-sha' }),
+      DC_INPUT_WITH_RELEASE: 'false',
+      DC_INPUT_NAME: 'pr-scan',
+      DC_INPUT_TAG: '',
+      DC_INPUT_COMMIT_SHA: '',
+      DC_INPUT_BRANCH: '',
+      DC_TRIGGER_EVENT: 'pull_request',
+      DC_TRIGGER_TAG: '',
+      DC_TRIGGER_BRANCH: 'feature/login',
+      DC_TRIGGER_COMMIT: 'merge-sha',
+      DC_REF_NAME: 'feature/login',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const args = result.calls.find((call) => call[0] === 'smctl' && call[1] === 'release' && call[2] === 'resolve' && call.includes('--output-json'));
+    assert.ok(!args.includes('--tag'));
+    assert.equal(args[args.indexOf('--commit-sha') + 1], 'merge-sha');
+    assert.equal(args[args.indexOf('--source-branch') + 1], 'feature/login');
+    assert.doesNotMatch(result.exported, /DC_REF_NAME<<[^\n]+\n\n/);
+    assert.match(result.stdout, /Trigger 'pull_request': tag='' branch='feature\/login' commit='merge-sha'/);
   } finally { data.cleanup(); }
 });
 

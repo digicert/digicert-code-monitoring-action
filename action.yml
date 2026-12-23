@@ -24,7 +24,7 @@ inputs:
     default: "false"
 
   tag:
-    description: "Release tag used only when with-release is true. When omitted on a tag-push or published-release event, the tag is resolved from the event context; otherwise it is required when with-release is true."
+    description: "Release tag. Overrides the tag detected from a release, tag-push, or tag-ref trigger. Required when with-release is true and the trigger provides no tag. In build mode a tag is passed to smctl as context only."
     required: false
 
   dc-release-id:
@@ -33,12 +33,12 @@ inputs:
     default: ""
 
   commit-sha:
-    description: "Optional commit SHA override used for checkout and all smctl --commit-sha arguments."
+    description: "Optional commit SHA override used for checkout and all smctl --commit-sha arguments; takes precedence over the trigger commit."
     required: false
     default: ""
 
   branch:
-    description: "Optional branch name override used for checkout and smctl branch metadata arguments."
+    description: "Optional branch name override used for checkout and smctl branch metadata arguments; takes precedence over the trigger branch."
     required: false
     default: ""
 
@@ -143,7 +143,7 @@ runs:
       run: bash "$ACTION_DIR/scripts/ensure-node.sh"
 
     # 1 -----------------------------------------------------------------------
-    - name: Block unsafe pull_request_target trigger
+    - name: Check workflow trigger
       shell: bash
       env:
         ACTION_DIR: ${{ github.action_path }}
@@ -184,6 +184,7 @@ runs:
       run: '"$DC_NODE" "$ACTION_DIR/dist/index.js" export-auth'
     # 4 -----------------------------------------------------------------------
     - name: Checkout repository
+      if: ${{ env.DC_RUN_ACTION != 'false' }}
       uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # v6.0.0
       with:
         persist-credentials: false
@@ -207,7 +208,7 @@ runs:
       run: '"$DC_NODE" "$ACTION_DIR/dist/index.js" cache-keys'
     - name: Restore smctl from cache
       id: smctl_cache
-      if: ${{ inputs.use-github-caching-service == 'true' }}
+      if: ${{ env.DC_RUN_ACTION != 'false' && inputs.use-github-caching-service == 'true' }}
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ env.DC_SMCTL_TOOL_CACHE_ROOT }}
@@ -256,7 +257,7 @@ runs:
         DC_INPUT_CODEQL_BUILD_MODE: ${{ inputs.codeql-build-mode }}
       run: '"$DC_NODE" "$ACTION_DIR/dist/index.js" resolve-languages'
     - name: Initialize CodeQL
-      if: ${{ env.DC_RUN_CODEQL == 'true' && env.DC_LANGUAGES != '' }}
+      if: ${{ env.DC_RUN_ACTION != 'false' && env.DC_RUN_CODEQL == 'true' && env.DC_LANGUAGES != '' }}
       uses: github/codeql-action/init@411bbbe57033eedfc1a82d68c01345aa96c737d7 # v4
       with:
         languages: ${{ env.DC_LANGUAGES }}
@@ -265,7 +266,7 @@ runs:
 
     # 9 -----------------------------------------------------------------------
     - name: Perform CodeQL Analysis
-      if: ${{ env.DC_RUN_CODEQL == 'true' && env.DC_LANGUAGES != '' }}
+      if: ${{ env.DC_RUN_ACTION != 'false' && env.DC_RUN_CODEQL == 'true' && env.DC_LANGUAGES != '' }}
       uses: github/codeql-action/analyze@411bbbe57033eedfc1a82d68c01345aa96c737d7 # v4
       with:
         upload: false

@@ -344,7 +344,24 @@ jobs:
 
 When `with-release: true`, the action runs `smctl release resolve --release --output-json`. SMCTL discovers repository, tag, commit, and available GitHub Release metadata from the checked-out repository and GitHub Actions event context, then creates a DigiCert release or reuses the matching release for that repository, tag, and commit. The action uses the resolved commit and source branch for subsequent scan and SBOM uploads. If `name` is omitted, the release name defaults to `<repository>-<tag>`; if `tag` is omitted on a tag-push or published-release event, it is discovered from the event context. Other triggers must provide `tag`.
 
-Build scans also use `smctl release resolve --output-json` to create a `BUILD_ONLY` record. The action passes an explicit `commit-sha` or `branch` only when the corresponding input is set; otherwise SMCTL resolves them from the checked-out repository and event context.
+Build scans also use `smctl release resolve --output-json` to create a `BUILD_ONLY` record.
+
+### Trigger context
+
+The action reads the workflow trigger and forwards the context it provides to smctl, so most workflows only need `host`, `api-key`, and `with-release`. `with-release` alone decides whether a `RELEASED` or `BUILD_ONLY` record is resolved; the trigger only supplies context. The `tag`, `branch`, and `commit-sha` inputs always override trigger values.
+
+| Trigger | Tag | Branch passed to smctl | Commit passed to smctl |
+| --- | --- | --- | --- |
+| `release` (`published`, `released`, `prereleased`) | Release tag | None; smctl picks the release target branch or default branch and verifies it contains the tagged commit | None; smctl uses the tagged commit |
+| `release` (any other action, e.g. `edited`, `deleted`) | — | — | Run is skipped with a notice |
+| `push` to a tag | Pushed tag | None; smctl verifies the default branch contains the tag | Pushed commit |
+| `push` to a branch | — | Pushed branch | Pushed commit |
+| `pull_request` | — | PR head branch | PR merge commit; `with-release: true` fails before checkout |
+| `workflow_dispatch`, `schedule`, other | Tag, when run on a tag | Branch, when run on a branch | Triggering commit |
+
+For scan and SBOM uploads, the branch label is the branch smctl resolved, otherwise the branch above. On release and tag triggers, the fallback is the release target branch, then the repository default branch, and only then the tag name.
+
+Subscribe to a single release action, normally `published`. GitHub sends both `published` and `released` when a non-prerelease is published, so listing both starts two competing jobs for the same tag.
 
 When `dc-release-id` is provided, the action uses that release ID directly for uploads and skips automatic resolution. This compatibility override is not verified; the caller must ensure it is valid. The deprecated `release-url`, `release-node-id`, `released-at`, and `source` inputs are only used when the downloaded smctl version lacks `release resolve`.
 
@@ -376,6 +393,8 @@ Example:
 | Error | Cause | Solution |
 | --- | --- | --- |
 | **`pull_request_target` rejected** | Unsafe event | Use `pull_request`, `push`, or `workflow_dispatch`. |
+| **`with-release: true` is not supported on pull_request events** | Release mode needs a tag | Use a `release` or tag-push trigger, or set `with-release: false`. |
+| **Run skipped with "release '…' events are not scanned"** | Workflow subscribes to release actions such as `edited` or `deleted` | Use `release: types: [published]`. |
 | **Host must use HTTPS** | Invalid `host` value | Use the HTTPS DigiCert host URL, for example `https://one.digicert.com`. |
 | **Release metadata not found** | Tag is not a published GitHub release or token lacks access | Publish the release, grant `contents: read`, or provide all release metadata inputs. |
 | **Checksum mismatch** | Downloaded or cached `smctl` does not match the CDN checksum | Retry and verify the DigiCert CDN; do not bypass the mismatch. |

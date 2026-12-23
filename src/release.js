@@ -28,7 +28,7 @@ function scanName(env, withRelease, tag) {
 
 function resolveTag(env, withRelease) {
   let tagRaw = env.DC_INPUT_TAG || '';
-  if ((!tagRaw || tagRaw === 'null') && (env.DC_REF || '').startsWith('refs/tags/')) tagRaw = env.DC_REF_NAME || '';
+  if (!tagRaw || tagRaw === 'null') tagRaw = env.DC_TRIGGER_TAG || '';
   if (withRelease && (!tagRaw || tagRaw === 'null')) {
     throw new Error("Input 'tag' is required when with-release is true (or trigger the workflow from a tag push).");
   }
@@ -112,8 +112,13 @@ function createRelease() {
   if (withRelease) args.push('--release');
   if (env.GITHUB_REPOSITORY_ID) args.push('--vcs-repository-id', env.GITHUB_REPOSITORY_ID);
   if (tag) args.push('--tag', tag);
-  if (env.DC_INPUT_COMMIT_SHA) args.push('--commit-sha', xargs(env.DC_INPUT_COMMIT_SHA));
-  if (env.DC_INPUT_BRANCH) args.push('--source-branch', xargs(env.DC_INPUT_BRANCH));
+  // Explicit inputs win; otherwise forward what the trigger provides. Release and tag triggers
+  // pass no branch so smctl can pick and verify the branch containing the tagged commit.
+  const commit = xargs(env.DC_INPUT_COMMIT_SHA || '') || env.DC_TRIGGER_COMMIT || '';
+  const branch = xargs(env.DC_INPUT_BRANCH || '') || env.DC_TRIGGER_BRANCH || '';
+  if (commit) args.push('--commit-sha', commit);
+  if (branch) args.push('--source-branch', branch);
+  console.log(`Trigger '${env.DC_TRIGGER_EVENT || 'unknown'}': tag='${tag}' branch='${branch}' commit='${commit}'`);
 
   for (const [field, value] of [
     ['release-url', env.DC_INPUT_RELEASE_URL],
@@ -152,7 +157,7 @@ function createRelease() {
 
   exportEnv('DC_RELEASE_ID', resolved.releaseId);
   exportEnv('DC_COMMIT_SHA', resolved.commitSha);
-  if (!env.DC_INPUT_BRANCH) exportEnv('DC_REF_NAME', resolved.sourceBranch || '');
+  if (!branch && typeof resolved.sourceBranch === 'string' && resolved.sourceBranch.trim()) exportEnv('DC_REF_NAME', resolved.sourceBranch);
   for (const warning of resolved.warnings || []) console.warn(`smctl: ${warning}`);
   console.log(`${resolved.reused ? 'Reused' : 'Created'} DigiCert release: ${resolved.releaseId}`);
 }

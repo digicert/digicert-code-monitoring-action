@@ -2,6 +2,7 @@
 
 const { exportEnv, xargs } = require('./common');
 const { parseExternal, downloadExternal } = require('./external');
+const { detectTrigger } = require('./trigger');
 
 function rejectControls(value, name) {
   if (/[\x00-\x1f\x7f]/.test(value)) throw new Error(`Invalid ${name}: contains control characters.`);
@@ -49,6 +50,9 @@ async function normalizeInputs() {
 
   const withRelease = xargs((env.RAW_WITH_RELEASE || 'false').toLowerCase()) || 'false';
   if (!['true', 'false'].includes(withRelease)) throw new Error(`Invalid with-release input: '${withRelease}' (use true|false)`);
+  if (withRelease === 'true' && env.GITHUB_EVENT_NAME === 'pull_request') {
+    throw new Error('with-release: true is not supported on pull_request events; use a release or tag push trigger, or set with-release: false for a BUILD_ONLY scan.');
+  }
   if (!env.RAW_API_KEY) throw new Error("Input 'api-key' is required.");
   rejectControls(env.RAW_API_KEY, 'api-key');
 
@@ -106,13 +110,18 @@ function resolveContext() {
   if (!env.GITHUB_REPOSITORY_OWNER || !env.GITHUB_REPOSITORY) throw new Error('Missing GitHub repository context (GITHUB_REPOSITORY_OWNER/GITHUB_REPOSITORY).');
   const repo = env.GITHUB_REPOSITORY.includes('/') ? env.GITHUB_REPOSITORY.slice(env.GITHUB_REPOSITORY.indexOf('/') + 1) : env.GITHUB_REPOSITORY;
   if (!repo || repo === env.GITHUB_REPOSITORY) throw new Error(`Could not parse repo name from GITHUB_REPOSITORY=${env.GITHUB_REPOSITORY}`);
-  const refName = xargs(env.DC_INPUT_BRANCH || '') || (env.GITHUB_EVENT_NAME === 'pull_request' ? env.GITHUB_HEAD_REF || env.GITHUB_REF_NAME || '' : env.GITHUB_REF_NAME || '');
+  const trigger = detectTrigger(env);
   const values = {
     DC_OWNER: env.GITHUB_REPOSITORY_OWNER,
     DC_REPO: repo,
     DC_COMMIT_SHA: xargs(env.DC_INPUT_COMMIT_SHA || '') || env.GITHUB_SHA || '',
     DC_REF: env.GITHUB_REF || '',
-    DC_REF_NAME: refName,
+    // Upload branch label; never the tag name unless no branch can be found at all.
+    DC_REF_NAME: xargs(env.DC_INPUT_BRANCH || '') || trigger.branch || trigger.fallbackBranch,
+    DC_TRIGGER_EVENT: trigger.event,
+    DC_TRIGGER_TAG: trigger.tag,
+    DC_TRIGGER_BRANCH: trigger.branch,
+    DC_TRIGGER_COMMIT: trigger.commit,
     DC_SARIF_OUTPUT: `${env.GITHUB_WORKSPACE}/codeql.sarif`,
     DC_GITLEAKS_SARIF_OUTPUT: 'gitleaks.sarif',
     DC_CODEQL_SCAN_ZIP: 'codeql-scan.zip',
