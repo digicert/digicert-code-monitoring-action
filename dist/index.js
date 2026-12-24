@@ -183,32 +183,45 @@ function authorArgs(args, author) {
   if (author.node_id) args.push('--author-external-global-id', String(author.node_id));
 }
 
-function createRelease() {
-  const env = process.env;
-  const provided = xargs(env.DC_INPUT_RELEASE_ID || '');
-  if (provided) {
-    exportEnv('DC_RELEASE_ID', provided);
-    console.log(`Using provided dc-release-id '${provided}' and skipping release creation.`);
-    return;
-  }
-  const withRelease = env.DC_INPUT_WITH_RELEASE === 'true';
+function scanName(env, withRelease, tag) {
   let name = env.DC_INPUT_NAME || '';
-  let tagRaw = env.DC_INPUT_TAG || '';
   if (withRelease) {
-    if ((!tagRaw || tagRaw === 'null') && (env.DC_REF || '').startsWith('refs/tags/')) tagRaw = env.DC_REF_NAME || '';
-    if ((!name || name === 'null') && env.DC_REPO) name = env.DC_REPO;
-    if (!name || name === 'null') throw new Error("Input 'name' is required when with-release is true.");
-    if (!tagRaw || tagRaw === 'null') throw new Error("Input 'tag' is required when with-release is true (or trigger the workflow from a tag push).");
+    if (!name || name === 'null') name = env.DC_REPO || '';
+    if (!name || name === 'null') throw new Error("Input 'name' is required when with-release is true and repository context is unavailable.");
+    name = `${name}-${tag}`;
+  } else if (!name || name === 'null') {
+    name = `${env.GITHUB_WORKFLOW || 'code-analysis-scan'}-${env.GITHUB_EVENT_NAME || 'manual'}`;
   }
-  let tag = '';
-  try { tag = xargs(tagRaw); } catch { tag = ''; }
-  let scanName = withRelease ? `${name}-${tagRaw}` : name;
-  if (!scanName || scanName === 'null') scanName = `${env.GITHUB_WORKFLOW || 'code-analysis-scan'}-${env.GITHUB_EVENT_NAME || 'manual'}`;
-  scanName = scanName.replace(/\s+/g, '-').replace(/[/\\]+/g, '-').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 100);
-  if (!scanName) scanName = `code-analysis-${env.GITHUB_EVENT_NAME || 'manual'}`;
+  name = name.replace(/\s+/g, '-').replace(/[/\\]+/g, '-').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 100);
+  return name || `code-analysis-${env.GITHUB_EVENT_NAME || 'manual'}`;
+}
+
+function resolveTag(env, withRelease) {
+  let tagRaw = env.DC_INPUT_TAG || '';
+  if (!tagRaw || tagRaw === 'null') tagRaw = env.DC_TRIGGER_TAG || '';
+  if (withRelease && (!tagRaw || tagRaw === 'null')) {
+    throw new Error("Input 'tag' is required when with-release is true (or trigger the workflow from a tag push).");
+  }
+  if (!tagRaw || tagRaw === 'null') return '';
+  try {
+    return xargs(tagRaw);
+  } catch {
+    throw new Error('Could not parse the tag input.');
+  }
+}
+
+function releaseResolveSupported() {
+  const result = run('smctl', ['release', 'resolve', '--help'], { allowFailure: true });
+  if (result.status === 0) return true;
+  const output = `${result.stdout || ''}\n${result.stderr || ''}`;
+  if (/unknown command.*resolve|no help topic.*resolve/i.test(output)) return false;
+  throw new Error(`Could not check whether smctl supports 'release resolve' (exit ${result.status}).\n${output.trim()}`);
+}
+
+function legacyCreateRelease(env, withRelease, tag, name) {
   const source = xargs((env.DC_INPUT_SOURCE || 'GITHUB_ACTION').toUpperCase()) || 'GITHUB_ACTION';
   if (!['GITHUB', 'GITHUB_ACTION'].includes(source)) throw new Error(`Invalid source: '${source}' (use GITHUB or GITHUB_ACTION).`);
-  const args = ['release', 'create', '--vcs-repository-id', env.GITHUB_REPOSITORY_ID || '', '--repository-source', 'GITHUB', '--source', source, '--name', scanName, '--author', env.GITHUB_ACTOR || '', '--commit-sha', env.DC_COMMIT_SHA || '', '--source-branch', env.DC_REF_NAME || ''];
+  const args = ['release', 'create', '--vcs-repository-id', env.GITHUB_REPOSITORY_ID || '', '--repository-source', 'GITHUB', '--source', source, '--name', name, '--author', env.GITHUB_ACTOR || '', '--commit-sha', env.DC_COMMIT_SHA || '', '--source-branch', env.DC_REF_NAME || ''];
   if (withRelease) {
     let url, externalId, globalId, releasedAt, author;
     if (env.DC_INPUT_RELEASE_URL && env.DC_INPUT_RELEASE_NODE_ID && env.DC_INPUT_RELEASED_AT) {
@@ -247,7 +260,80 @@ function createRelease() {
   console.log(`Release created: ${id}`);
 }
 
+function createRelease() {
+  const env = process.env;
+  const provided = xargs(env.DC_INPUT_RELEASE_ID || '');
+  if (provided) {
+    exportEnv('DC_RELEASE_ID', provided);
+    console.log(`Using provided dc-release-id '${provided}' and skipping release creation.`);
+    return;
+  }
+
+  const withRelease = env.DC_INPUT_WITH_RELEASE === 'true';
+  const tag = resolveTag(env, withRelease);
+  const name = scanName(env, withRelease, tag);
+  if (!releaseResolveSupported()) {
+    console.warn("This smctl version does not support 'release resolve'; using the legacy 'release create' flow.");
+    legacyCreateRelease(env, withRelease, tag, name);
+    return;
+  }
+
+  const args = ['release', 'resolve', '--output-json', '--name', name];
+  if (withRelease) args.push('--release');
+  if (env.GITHUB_REPOSITORY_ID) args.push('--vcs-repository-id', env.GITHUB_REPOSITORY_ID);
+  if (tag) args.push('--tag', tag);
+  // Explicit inputs win; otherwise forward what the trigger provides. Release and tag triggers
+  // pass no branch so smctl can pick and verify the branch containing the tagged commit.
+  const commit = xargs(env.DC_INPUT_COMMIT_SHA || '') || env.DC_TRIGGER_COMMIT || '';
+  const branch = xargs(env.DC_INPUT_BRANCH || '') || env.DC_TRIGGER_BRANCH || '';
+  if (commit) args.push('--commit-sha', commit);
+  if (branch) args.push('--source-branch', branch);
+  console.log(`Trigger '${env.DC_TRIGGER_EVENT || 'unknown'}': tag='${tag}' branch='${branch}' commit='${commit}'`);
+
+  for (const [field, value] of [
+    ['release-url', env.DC_INPUT_RELEASE_URL],
+    ['release-node-id', env.DC_INPUT_RELEASE_NODE_ID],
+    ['released-at', env.DC_INPUT_RELEASED_AT],
+  ]) {
+    if (value) console.warn(`Input '${field}' is deprecated and ignored when smctl supports 'release resolve'.`);
+  }
+  if (env.DC_INPUT_SOURCE && env.DC_INPUT_SOURCE !== 'GITHUB_ACTION') {
+    console.warn("Input 'source' is deprecated and ignored when smctl supports 'release resolve'.");
+  }
+
+  const result = run('smctl', args, {
+    allowFailure: true,
+    env: { ...env, SM_LOG_OUTPUT: 'stderr' },
+  });
+  if (result.status !== 0) {
+    throw new Error(`smctl release resolve failed (exit ${result.status}).\n${(result.stderr || result.stdout || '').trim()}`);
+  }
+
+  let resolved;
+  try {
+    resolved = JSON.parse((result.stdout || '').trim());
+  } catch (error) {
+    throw new Error(`Could not parse JSON from 'smctl release resolve': ${error.message}`);
+  }
+  if (!resolved || typeof resolved !== 'object' || Array.isArray(resolved)) {
+    throw new Error("'smctl release resolve' returned an invalid JSON object.");
+  }
+  if (typeof resolved.releaseId !== 'string' || !resolved.releaseId.trim()) {
+    throw new Error("'smctl release resolve' JSON did not include a valid releaseId.");
+  }
+  if (typeof resolved.commitSha !== 'string' || !resolved.commitSha.trim()) {
+    throw new Error("'smctl release resolve' JSON did not include a valid commitSha.");
+  }
+
+  exportEnv('DC_RELEASE_ID', resolved.releaseId);
+  exportEnv('DC_COMMIT_SHA', resolved.commitSha);
+  if (!branch && typeof resolved.sourceBranch === 'string' && resolved.sourceBranch.trim()) exportEnv('DC_REF_NAME', resolved.sourceBranch);
+  for (const warning of resolved.warnings || []) console.warn(`smctl: ${warning}`);
+  console.log(`${resolved.reused ? 'Reused' : 'Created'} DigiCert release: ${resolved.releaseId}`);
+}
+
 module.exports = { createRelease };
+
 
 /***/ }),
 
@@ -498,6 +584,7 @@ module.exports = { startScans, resolveLanguages, verifyScans, packageSarifs, upl
 
 const { exportEnv, xargs } = __nccwpck_require__(128);
 const { parseExternal, downloadExternal } = __nccwpck_require__(650);
+const { detectTrigger } = __nccwpck_require__(981);
 
 function rejectControls(value, name) {
   if (/[\x00-\x1f\x7f]/.test(value)) throw new Error(`Invalid ${name}: contains control characters.`);
@@ -545,6 +632,9 @@ async function normalizeInputs() {
 
   const withRelease = xargs((env.RAW_WITH_RELEASE || 'false').toLowerCase()) || 'false';
   if (!['true', 'false'].includes(withRelease)) throw new Error(`Invalid with-release input: '${withRelease}' (use true|false)`);
+  if (withRelease === 'true' && env.GITHUB_EVENT_NAME === 'pull_request') {
+    throw new Error('with-release: true is not supported on pull_request events; use a release or tag push trigger, or set with-release: false for a BUILD_ONLY scan.');
+  }
   if (!env.RAW_API_KEY) throw new Error("Input 'api-key' is required.");
   rejectControls(env.RAW_API_KEY, 'api-key');
 
@@ -602,13 +692,18 @@ function resolveContext() {
   if (!env.GITHUB_REPOSITORY_OWNER || !env.GITHUB_REPOSITORY) throw new Error('Missing GitHub repository context (GITHUB_REPOSITORY_OWNER/GITHUB_REPOSITORY).');
   const repo = env.GITHUB_REPOSITORY.includes('/') ? env.GITHUB_REPOSITORY.slice(env.GITHUB_REPOSITORY.indexOf('/') + 1) : env.GITHUB_REPOSITORY;
   if (!repo || repo === env.GITHUB_REPOSITORY) throw new Error(`Could not parse repo name from GITHUB_REPOSITORY=${env.GITHUB_REPOSITORY}`);
-  const refName = xargs(env.DC_INPUT_BRANCH || '') || (env.GITHUB_EVENT_NAME === 'pull_request' ? env.GITHUB_HEAD_REF || env.GITHUB_REF_NAME || '' : env.GITHUB_REF_NAME || '');
+  const trigger = detectTrigger(env);
   const values = {
     DC_OWNER: env.GITHUB_REPOSITORY_OWNER,
     DC_REPO: repo,
     DC_COMMIT_SHA: xargs(env.DC_INPUT_COMMIT_SHA || '') || env.GITHUB_SHA || '',
     DC_REF: env.GITHUB_REF || '',
-    DC_REF_NAME: refName,
+    // Upload branch label; never the tag name unless no branch can be found at all.
+    DC_REF_NAME: xargs(env.DC_INPUT_BRANCH || '') || trigger.branch || trigger.fallbackBranch,
+    DC_TRIGGER_EVENT: trigger.event,
+    DC_TRIGGER_TAG: trigger.tag,
+    DC_TRIGGER_BRANCH: trigger.branch,
+    DC_TRIGGER_COMMIT: trigger.commit,
     DC_SARIF_OUTPUT: `${env.GITHUB_WORKSPACE}/codeql.sarif`,
     DC_GITLEAKS_SARIF_OUTPUT: 'gitleaks.sarif',
     DC_CODEQL_SCAN_ZIP: 'codeql-scan.zip',
@@ -757,6 +852,75 @@ module.exports = { cacheKeys, downloadSmctl, downloadGitleaks, addTools };
 
 /***/ }),
 
+/***/ 981:
+/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
+
+
+
+const fs = __nccwpck_require__(24);
+
+const RELEASE_ACTIONS = ['published', 'released', 'prereleased'];
+
+function readEvent(env) {
+  if (!env.GITHUB_EVENT_PATH) return {};
+  try {
+    const event = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+    return event && typeof event === 'object' ? event : {};
+  } catch {
+    return {};
+  }
+}
+
+function clean(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  return /[\x00-\x1f\x7f]/.test(trimmed) ? '' : trimmed;
+}
+
+// target_commitish may be a branch or a commit SHA; only branch-like values are usable.
+function branchName(value) {
+  const name = clean(value);
+  if (!name || name === 'HEAD' || name.startsWith('-') || /\s/.test(name) || /^[0-9a-f]{7,64}$/i.test(name)) return '';
+  return name.replace(/^refs\/heads\//, '');
+}
+
+function refParts(env) {
+  const ref = clean(env.GITHUB_REF);
+  if (ref.startsWith('refs/tags/')) return { tag: ref.slice('refs/tags/'.length), branch: '' };
+  if (ref.startsWith('refs/heads/')) return { tag: '', branch: ref.slice('refs/heads/'.length) };
+  return { tag: '', branch: '' };
+}
+
+// Values the trigger provides. tag/branch/commit are forwarded to smctl; fallbackBranch only
+// labels uploads when no branch is known, so smctl can still verify its own branch choice.
+function detectTrigger(env = process.env) {
+  const event = clean(env.GITHUB_EVENT_NAME);
+  const payload = readEvent(env);
+  const defaultBranch = branchName(payload.repository?.default_branch);
+  const sha = clean(env.GITHUB_SHA);
+  const ref = refParts(env);
+  const context = { event, action: clean(payload.action), tag: '', branch: '', commit: '', fallbackBranch: '', skip: false, reason: '' };
+
+  if (event === 'release') {
+    if (!RELEASE_ACTIONS.includes(context.action)) {
+      return { ...context, skip: true, reason: `release '${context.action || 'unknown'}' events are not scanned; use release types published, released or prereleased.` };
+    }
+    // GITHUB_SHA is not guaranteed to be the tagged commit, so smctl derives the commit from the tag.
+    const tag = clean(payload.release?.tag_name) || ref.tag;
+    return { ...context, tag, fallbackBranch: branchName(payload.release?.target_commitish) || defaultBranch || tag };
+  }
+  if (event === 'pull_request') {
+    return { ...context, branch: clean(env.GITHUB_HEAD_REF) || clean(env.GITHUB_REF_NAME), commit: sha };
+  }
+  if (ref.tag) return { ...context, tag: ref.tag, commit: sha, fallbackBranch: defaultBranch || ref.tag };
+  return { ...context, branch: ref.branch || clean(env.GITHUB_REF_NAME), commit: sha };
+}
+
+module.exports = { detectTrigger, branchName, RELEASE_ACTIONS };
+
+
+/***/ }),
+
 /***/ 421:
 /***/ ((module) => {
 
@@ -858,10 +1022,17 @@ const setup = __nccwpck_require__(292);
 const tools = __nccwpck_require__(606);
 const release = __nccwpck_require__(712);
 const scans = __nccwpck_require__(491);
+const { exportEnv } = __nccwpck_require__(128);
+const { detectTrigger } = __nccwpck_require__(981);
 
 function guardTrigger() {
   if (process.env.GITHUB_EVENT_NAME === 'pull_request_target') {
     throw new Error('This action must not run on pull_request_target due to secret exposure risk.\nUse pull_request (or push/workflow_dispatch) instead.');
+  }
+  const trigger = detectTrigger();
+  if (trigger.skip) {
+    console.log(`::notice title=DigiCert Code Monitoring skipped::${trigger.reason}`);
+    exportEnv('DC_RUN_ACTION', 'false');
   }
 }
 
@@ -890,6 +1061,8 @@ async function main() {
   if (!Object.hasOwn(steps, step)) {
     throw new Error(`Unknown action step: ${step}`);
   }
+  // An unsupported trigger was detected by guard-trigger; every later step becomes a no-op.
+  if (step !== 'guard-trigger' && process.env.DC_RUN_ACTION === 'false') return;
   await steps[step]();
 }
 

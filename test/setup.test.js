@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -119,4 +120,77 @@ test('preserves quoted trailing whitespace when normalizing with xargs', () => {
   const result = execute('resolve-context', { GITHUB_REPOSITORY_OWNER: 'owner', GITHUB_REPOSITORY: 'owner/repo', DC_INPUT_BRANCH: "'branch  '", GITHUB_WORKSPACE: '/work' });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.output, /DC_REF_NAME<<[^\n]+\nbranch  \n/);
+});
+test('derives tag, branch and commit from the workflow trigger', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-event-'));
+  const eventFile = (payload) => {
+    const file = path.join(directory, `${crypto.randomUUID()}.json`);
+    fs.writeFileSync(file, JSON.stringify(payload));
+    return file;
+  };
+  const value = (output, name) => new RegExp(`${name}<<[^\\n]+\\n([^\\n]*)\\n`).exec(output)?.[1];
+  const base = { GITHUB_REPOSITORY_OWNER: 'owner', GITHUB_REPOSITORY: 'owner/repo', GITHUB_WORKSPACE: '/work', GITHUB_SHA: 'trigger-sha', GITHUB_HEAD_REF: '', DC_INPUT_BRANCH: '', DC_INPUT_COMMIT_SHA: '' };
+  const cases = [
+    {
+      name: 'release with branch target',
+      env: { GITHUB_EVENT_NAME: 'release', GITHUB_REF: 'refs/tags/v1', GITHUB_REF_NAME: 'v1', GITHUB_EVENT_PATH: eventFile({ action: 'published', release: { tag_name: 'v1', target_commitish: 'release/1.x' }, repository: { default_branch: 'main' } }) },
+      expected: { tag: 'v1', branch: '', commit: '', ref: 'release/1.x' },
+    },
+    {
+      name: 'release with SHA target',
+      env: { GITHUB_EVENT_NAME: 'release', GITHUB_REF: 'refs/tags/v2', GITHUB_REF_NAME: 'v2', GITHUB_EVENT_PATH: eventFile({ action: 'published', release: { tag_name: 'v2', target_commitish: 'bb77f13666f4fb266176ece86982384dd71ea902' }, repository: { default_branch: 'main' } }) },
+      expected: { tag: 'v2', branch: '', commit: '', ref: 'main' },
+    },
+    {
+      name: 'tag push',
+      env: { GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/tags/v3', GITHUB_REF_NAME: 'v3', GITHUB_EVENT_PATH: eventFile({ repository: { default_branch: 'main' } }) },
+      expected: { tag: 'v3', branch: '', commit: 'trigger-sha', ref: 'main' },
+    },
+    {
+      name: 'tag push without event file',
+      env: { GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/tags/v4', GITHUB_REF_NAME: 'v4', GITHUB_EVENT_PATH: '' },
+      expected: { tag: 'v4', branch: '', commit: 'trigger-sha', ref: 'v4' },
+    },
+    {
+      name: 'branch push',
+      env: { GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/feature/x', GITHUB_REF_NAME: 'feature/x', GITHUB_EVENT_PATH: '' },
+      expected: { tag: '', branch: 'feature/x', commit: 'trigger-sha', ref: 'feature/x' },
+    },
+    {
+      name: 'pull request',
+      env: { GITHUB_EVENT_NAME: 'pull_request', GITHUB_REF: 'refs/pull/5/merge', GITHUB_REF_NAME: '5/merge', GITHUB_HEAD_REF: 'feature/y', GITHUB_EVENT_PATH: '' },
+      expected: { tag: '', branch: 'feature/y', commit: 'trigger-sha', ref: 'feature/y' },
+    },
+    {
+      name: 'workflow_dispatch on a tag',
+      env: { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/tags/v5', GITHUB_REF_NAME: 'v5', GITHUB_EVENT_PATH: eventFile({ repository: { default_branch: 'main' } }) },
+      expected: { tag: 'v5', branch: '', commit: 'trigger-sha', ref: 'main' },
+    },
+    {
+      name: 'branch input overrides trigger',
+      env: { GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', GITHUB_REF_NAME: 'main', GITHUB_EVENT_PATH: '', DC_INPUT_BRANCH: 'other' },
+      expected: { tag: '', branch: 'main', commit: 'trigger-sha', ref: 'other' },
+    },
+  ];
+  try {
+    for (const { name, env, expected } of cases) {
+      const result = execute('resolve-context', { ...base, ...env });
+      assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+      assert.deepEqual({
+        tag: value(result.output, 'DC_TRIGGER_TAG'),
+        branch: value(result.output, 'DC_TRIGGER_BRANCH'),
+        commit: value(result.output, 'DC_TRIGGER_COMMIT'),
+        ref: value(result.output, 'DC_REF_NAME'),
+      }, expected, name);
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('rejects with-release on pull_request before checkout', () => {
+  const base = { RAW_HOST: 'https://example.com', RAW_CDN: 'https://cdn.example', RAW_API_KEY: 'secret', RAW_WITH_RELEASE: 'true' };
+  const rejected = execute('normalize-inputs', { ...base, GITHUB_EVENT_NAME: 'pull_request' });
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /not supported on pull_request/);
+  assert.equal(rejected.output, '');
+  assert.equal(execute('normalize-inputs', { ...base, GITHUB_EVENT_NAME: 'release' }).status, 0);
 });

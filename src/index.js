@@ -4,10 +4,17 @@ const setup = require('./setup');
 const tools = require('./tools');
 const release = require('./release');
 const scans = require('./scans');
+const { exportEnv } = require('./common');
+const { detectTrigger } = require('./trigger');
 
 function guardTrigger() {
   if (process.env.GITHUB_EVENT_NAME === 'pull_request_target') {
     throw new Error('This action must not run on pull_request_target due to secret exposure risk.\nUse pull_request (or push/workflow_dispatch) instead.');
+  }
+  const trigger = detectTrigger();
+  if (trigger.skip) {
+    console.log(`::notice title=DigiCert Code Monitoring skipped::${trigger.reason}`);
+    exportEnv('DC_RUN_ACTION', 'false');
   }
 }
 
@@ -36,6 +43,8 @@ async function main() {
   if (!Object.hasOwn(steps, step)) {
     throw new Error(`Unknown action step: ${step}`);
   }
+  // An unsupported trigger was detected by guard-trigger; every later step becomes a no-op.
+  if (step !== 'guard-trigger' && process.env.DC_RUN_ACTION === 'false') return;
   await steps[step]();
 }
 
